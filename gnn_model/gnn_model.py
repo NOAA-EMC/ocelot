@@ -1913,7 +1913,7 @@ class GNNLightning(pl.LightningModule):
         torch.no_grad() so their predictions can seed synthetic feedback without
         storing a full computational graph.
         """
-        from ar.synthetic import build_synthetic_window
+        from ar.rollout import run_rollout
 
         ar_steps = len(sequence)  # number of AR rollout steps
 
@@ -1940,118 +1940,68 @@ class GNNLightning(pl.LightningModule):
 
         total_loss = torch.tensor(0.0, device=self.device, requires_grad=True)
         num_loss_terms = 0
-        prev_predictions: Optional[Dict[str, List[torch.Tensor]]] = None
 
-        # [MK DEBUG] for K=2 wihle AR=3. wrapping loss lope within autocast loop, disable cache
-        with torch.autocast(device_type="cuda", dtype=torch.float16, cache_enabled=False):
-            for i in range(ar_steps):
-                # Build encoder input for this step
-                if i == 0:
-                    current_input = sequence[0]   # real observations
-                    is_first = True
-                else:
-                    # Synthetic feedback: replace input features/positions with prior predictions.
-                    # prev_window=sequence[i-1] provides target node positions/edges for the
-                    # spatial-mismatch path (ungridded satellite instruments).
-                    current_input = build_synthetic_window(
-                        prev_predictions,
-                        prev_window=sequence[i - 1],
-                        template_window=sequence[i],
-                        observation_config=self.observation_config,
-                    )
-                    is_first = False
+        def on_window(i, current_input, prev_predictions, _mesh_features):
+            nonlocal total_loss, num_loss_terms
+            if i not in loss_windows:
+                return
+            # Window i's own targets match its prediction locations exactly
+            ground_truth_data = self._extract_ground_truths_and_metadata(current_input, prev_predictions)
 
-                # Forward pass — no grad for windows before the truncation boundary
-                # Truncated BPTT
-                # if i < start_loss_from:
-                # front-tail BPTT
-                if i not in loss_windows:
-                    with torch.no_grad():
-                        result = self(current_input, is_first_ar_window=is_first)
-                        if isinstance(result, tuple):
-                            prev_predictions, _ = result
-                        else:
-                            prev_predictions = result
-                    # Detach so the synthetic window built from these predictions
-                    # has no gradient path into the earlier graph.
-                    prev_predictions = {
-                        k: [p.detach() for p in v]
-                        for k, v in prev_predictions.items()
-                    }
-                    if hasattr(self.swt, "detach_cache"):
-                        self.swt.detach_cache()
+            for node_type, preds_list in prev_predictions.items():
+                if node_type not in ground_truth_data:
                     continue
 
-                # Within-gradient window
-                result = self(current_input, is_first_ar_window=is_first)
-                if isinstance(result, tuple):
-                    prev_predictions, _ = result
-                else:
-                    prev_predictions = result
+                inst_name = (
+                    node_type.split("_target_step")[0]
+                    if "_target_step" in node_type
+                    else node_type.replace("_target", "")
+                )
+                inst_id = self.instrument_name_to_id.get(inst_name, None)
+                instrument_weight = (
+                    self.instrument_weights.get(inst_id, 1.0) if inst_id is not None else 1.0
+                )
 
-                # Ground truth comes from sequence[i+1]
-                # target_window = sequence[i + 1]
-                # ground_truth_data = self._extract_ground_truths_and_metadata(target_window, prev_predictions)
-                # CORRECT — sequence[i]'s own targets match prediction locations exactly
-                ground_truth_data = self._extract_ground_truths_and_metadata(current_input, prev_predictions)
-
-                for node_type, preds_list in prev_predictions.items():
-                    if node_type not in ground_truth_data:
+                gt_data = ground_truth_data[node_type]
+                if len(preds_list) != len(gt_data["gts_list"]):
+                    raise RuntimeError(
+                        f"{node_type} ar{i}: {len(preds_list)} prediction steps vs "
+                        f"{len(gt_data['gts_list'])} target steps"
+                    )
+                for step, (y_pred, y_true, instrument_ids, valid_mask) in enumerate(zip(
+                    preds_list,
+                    gt_data["gts_list"],
+                    gt_data["instrument_ids_list"],
+                    gt_data["valid_mask_list"],
+                )):
+                    if y_pred is None or y_true is None:
+                        continue
+                    if y_pred.numel() == 0 or y_true.numel() == 0:
+                        continue
+                    if y_pred.shape[0] != y_true.shape[0]:
+                        raise RuntimeError(
+                            f"Row mismatch for {node_type} ar{i} step {step}: "
+                            f"y_pred {tuple(y_pred.shape)} vs y_true {tuple(y_true.shape)}"
+                        )
+                    if not torch.isfinite(y_pred).all():
+                        y_pred = torch.nan_to_num(y_pred, nan=0.0, posinf=0.0, neginf=0.0)
+                    if not torch.isfinite(y_true).all():
+                        y_true = torch.nan_to_num(y_true, nan=0.0, posinf=0.0, neginf=0.0)
+                    if valid_mask is not None and valid_mask.sum() == 0:
                         continue
 
-                    inst_name = (
-                        node_type.split("_target_step")[0]
-                        if "_target_step" in node_type
-                        else node_type.replace("_target", "")
-                    )
-                    inst_id = self.instrument_name_to_id.get(inst_name, None)
-                    instrument_weight = (
-                        self.instrument_weights.get(inst_id, 1.0) if inst_id is not None else 1.0
-                    )
+                    channel_loss = self._compute_channel_loss(y_pred, y_true, instrument_ids, valid_mask)
+                    if not torch.isfinite(channel_loss):
+                        continue
 
-                    gt_data = ground_truth_data[node_type]
-                    if len(preds_list) != len(gt_data["gts_list"]):
-                        raise RuntimeError(
-                            f"{node_type} ar{i}: {len(preds_list)} prediction steps vs "
-                            f"{len(gt_data['gts_list'])} target steps"
-                        )
-                    for step, (y_pred, y_true, instrument_ids, valid_mask) in enumerate(zip(
-                        preds_list,
-                        gt_data["gts_list"],
-                        gt_data["instrument_ids_list"],
-                        gt_data["valid_mask_list"],
-                    )):
-                        if y_pred is None or y_true is None:
-                            continue
-                        if y_pred.numel() == 0 or y_true.numel() == 0:
-                            continue
-                        if y_pred.shape[0] != y_true.shape[0]:
-                            raise RuntimeError(
-                                f"Row mismatch for {node_type} ar{i} step {step}: "
-                                f"y_pred {tuple(y_pred.shape)} vs y_true {tuple(y_true.shape)}"
-                            )
-                        if not torch.isfinite(y_pred).all():
-                            y_pred = torch.nan_to_num(y_pred, nan=0.0, posinf=0.0, neginf=0.0)
-                        if not torch.isfinite(y_true).all():
-                            y_true = torch.nan_to_num(y_true, nan=0.0, posinf=0.0, neginf=0.0)
-                        if valid_mask is not None and valid_mask.sum() == 0:
-                            continue
+                    total_loss = total_loss + channel_loss * instrument_weight
+                    num_loss_terms += 1
 
-                        channel_loss = self._compute_channel_loss(y_pred, y_true, instrument_ids, valid_mask)
-                        if not torch.isfinite(channel_loss):
-                            continue
-
-                        total_loss = total_loss + channel_loss * instrument_weight
-                        num_loss_terms += 1
-
-                # detach feedback + cache at end of grad window to prevent later AR step brings smoothing effect to the earlier AR steps
-                # maybe help for longer chains.
-                prev_predictions = {
-                    k: [p.detach() for p in v]
-                    for k, v in prev_predictions.items()
-                }
-                if hasattr(self.swt, "detach_cache"):
-                    self.swt.detach_cache()
+        # Windows outside loss_windows run under no_grad; every window's predictions
+        # are fed back detached (pushforward), see ar/rollout.py.
+        # [MK DEBUG] for K=2 wihle AR=3. wrapping loss lope within autocast loop, disable cache
+        with torch.autocast(device_type="cuda", dtype=torch.float16, cache_enabled=False):
+            run_rollout(self, sequence, on_window, grad_windows=loss_windows)
 
         # Anchor zero-loss to all parameters to keep DDP happy
         dummy_loss = sum(p.sum() * 0.0 for p in self.parameters())
@@ -2356,7 +2306,7 @@ class GNNLightning(pl.LightningModule):
         CSVs are written per AR step with pinned init and AR lead offset,
         consistent with eval-mode prediction.
         """
-        from ar.synthetic import build_synthetic_window
+        from ar.rollout import run_rollout
 
         ar_steps = len(sequence)
         if batch_idx < 3:
@@ -2379,142 +2329,126 @@ class GNNLightning(pl.LightningModule):
         # init pinned to first window (matches eval-mode CSV naming)
         rollout_init_str = self._extract_init_time_str(sequence[0])
 
-        prev_predictions = None
         ar_mesh_features = []   # one entry per AR step, for multi-step mesh output
-        first_mesh_features = []
         first_predictions = None         # for verbose histograms (AR step 0)
         first_ground_truth = None
 
-        with torch.no_grad():
-            for ar_i in range(ar_steps):
-                if ar_i == 0:
-                    current_input, is_first = sequence[0], True
+        def on_window(ar_i, current_input, all_predictions, mesh_features_per_step):
+            nonlocal total_loss, num_predictions, first_predictions, first_ground_truth
+            is_first = ar_i == 0
+            ground_truth_data = self._extract_ground_truths_and_metadata(current_input, all_predictions)
+
+            if ar_i == 0:
+                # first_mesh_features = mesh_features_per_step
+                first_predictions = all_predictions
+                first_ground_truth = ground_truth_data
+            ar_mesh_features.append(mesh_features_per_step)
+            print(f"[MESHDIAG] ar_i={ar_i} is_first={is_first} "
+                  f"n_mesh_feats={len(mesh_features_per_step) if mesh_features_per_step else 0}")
+
+            ar_loss = torch.tensor(0.0, device=self.device)
+            ar_terms = 0
+
+            for node_type, preds_list in all_predictions.items():
+                if node_type not in ground_truth_data:
+                    continue
+                if "_target_step" in node_type:
+                    inst_name = node_type.split("_target_step")[0]
                 else:
-                    current_input = build_synthetic_window(
-                        prev_predictions,
-                        prev_window=sequence[ar_i - 1],
-                        template_window=sequence[ar_i],
-                        observation_config=self.observation_config,
+                    inst_name = node_type.replace("_target", "")
+                inst_id = self.instrument_name_to_id.get(inst_name, None)
+                instrument_weight = self.instrument_weights.get(inst_id, 1.0) if inst_id is not None else 1.0
+
+                gt_data = ground_truth_data[node_type]
+                gts_list = gt_data["gts_list"]
+                instrument_ids_list = gt_data["instrument_ids_list"]
+                valid_mask_list = gt_data["valid_mask_list"]
+                if len(preds_list) != len(gts_list):
+                    raise RuntimeError(
+                        f"{node_type} ar{ar_i}: {len(preds_list)} prediction steps vs "
+                        f"{len(gts_list)} target steps"
                     )
-                    is_first = False
 
-                result = self(current_input, is_first_ar_window=is_first)
-                if isinstance(result, tuple):
-                    all_predictions, mesh_features_per_step = result
-                else:
-                    all_predictions, mesh_features_per_step = result, []
-
-                prev_predictions = all_predictions          # feedback uses predictions only
-                ground_truth_data = self._extract_ground_truths_and_metadata(current_input, all_predictions)
-
-                if ar_i == 0:
-                    # first_mesh_features = mesh_features_per_step
-                    first_predictions = all_predictions
-                    first_ground_truth = ground_truth_data
-                ar_mesh_features.append(mesh_features_per_step)
-                print(f"[MESHDIAG] ar_i={ar_i} is_first={is_first} "
-                      f"n_mesh_feats={len(mesh_features_per_step) if mesh_features_per_step else 0}")
-
-                ar_loss = torch.tensor(0.0, device=self.device)
-                ar_terms = 0
-
-                for node_type, preds_list in all_predictions.items():
-                    if node_type not in ground_truth_data:
+                for step, (y_pred, y_true, instrument_ids, valid_mask) in enumerate(
+                    zip(preds_list, gts_list, instrument_ids_list, valid_mask_list)
+                ):
+                    if y_pred is None or y_true is None or y_pred.numel() == 0 or y_true.numel() == 0:
                         continue
-                    if "_target_step" in node_type:
-                        inst_name = node_type.split("_target_step")[0]
-                    else:
-                        inst_name = node_type.replace("_target", "")
-                    inst_id = self.instrument_name_to_id.get(inst_name, None)
-                    instrument_weight = self.instrument_weights.get(inst_id, 1.0) if inst_id is not None else 1.0
-
-                    gt_data = ground_truth_data[node_type]
-                    gts_list = gt_data["gts_list"]
-                    instrument_ids_list = gt_data["instrument_ids_list"]
-                    valid_mask_list = gt_data["valid_mask_list"]
-                    if len(preds_list) != len(gts_list):
+                    if y_pred.shape != y_true.shape:
                         raise RuntimeError(
-                            f"{node_type} ar{ar_i}: {len(preds_list)} prediction steps vs "
-                            f"{len(gts_list)} target steps"
+                            f"Row mismatch for {node_type} ar{ar_i} step {step}: "
+                            f"y_pred {tuple(y_pred.shape)} vs y_true {tuple(y_true.shape)}"
                         )
+                    if not torch.isfinite(y_pred).all():
+                        y_pred = torch.nan_to_num(y_pred, nan=0.0, posinf=0.0, neginf=0.0)
+                    if not torch.isfinite(y_true).all():
+                        y_true = torch.nan_to_num(y_true, nan=0.0, posinf=0.0, neginf=0.0)
+                    if valid_mask is not None:
+                        valid_mask = valid_mask.to(dtype=torch.bool, device=y_pred.device)
+                        if valid_mask.numel() == 0 or valid_mask.sum() == 0:
+                            continue
 
-                    for step, (y_pred, y_true, instrument_ids, valid_mask) in enumerate(
-                        zip(preds_list, gts_list, instrument_ids_list, valid_mask_list)
+                    channel_loss = self._compute_channel_loss(y_pred, y_true, instrument_ids, valid_mask)
+                    if not torch.isfinite(channel_loss):
+                        if self.trainer.is_global_zero:
+                            print(f"[WARN] Non-finite channel_loss {node_type} ar{ar_i} step{step}; skipping.")
+                        continue
+
+                    weighted_loss = channel_loss * instrument_weight
+                    total_loss = total_loss + weighted_loss
+                    ar_loss = ar_loss + weighted_loss
+                    num_predictions += 1
+                    ar_terms += 1
+
+                    self.log(
+                        f"val_loss_{node_type}", weighted_loss.detach(),
+                        sync_dist=False, on_epoch=True, batch_size=1,
+                        prog_bar=False, logger=True, rank_zero_only=True,
+                    )
+
+                    # --- masked per-channel metrics ---
+                    y_pred_unnorm = self.unnormalize_standardscaler(y_pred, node_type)
+                    y_true_unnorm = self.unnormalize_standardscaler(y_true, node_type)
+                    if valid_mask is not None:
+                        vm_f = valid_mask.float()
+                        denom_ch = vm_f.sum(dim=0).clamp_min(1.0)
+                        mse_elems = (y_pred_unnorm - y_true_unnorm).pow(2)
+                        rmse_ch = torch.sqrt((mse_elems * vm_f).sum(dim=0) / denom_ch + 1e-12)
+                        mae_ch = ((y_pred_unnorm - y_true_unnorm).abs() * vm_f).sum(dim=0) / denom_ch
+                        bias_ch = ((y_pred_unnorm - y_true_unnorm) * vm_f).sum(dim=0) / denom_ch
+                    else:
+                        rmse_ch = torch.sqrt(F.mse_loss(y_pred_unnorm, y_true_unnorm, reduction="none")).mean(dim=0)
+                        mae_ch = F.l1_loss(y_pred_unnorm, y_true_unnorm, reduction="none").mean(dim=0)
+                        bias_ch = (y_pred_unnorm - y_true_unnorm).mean(dim=0)
+
+                    all_step_rmse[node_type].append(rmse_ch)
+                    all_step_mae[node_type].append(mae_ch)
+                    all_step_bias[node_type].append(bias_ch)
+
+                    # --- val CSV (AR-aware: per-AR dir, pinned init, AR lead offset) ---
+                    if (
+                        self.trainer.is_global_zero
+                        and step == 0
+                        and self.val_csv_enabled
+                        and batch_idx < max(1, self.val_csv_num_batches)
+                        and (self.current_epoch % max(1, self.val_csv_every_n_epochs) == 0)
                     ):
-                        if y_pred is None or y_true is None or y_pred.numel() == 0 or y_true.numel() == 0:
-                            continue
-                        if y_pred.shape != y_true.shape:
-                            raise RuntimeError(
-                                f"Row mismatch for {node_type} ar{ar_i} step {step}: "
-                                f"y_pred {tuple(y_pred.shape)} vs y_true {tuple(y_true.shape)}"
-                            )
-                        if not torch.isfinite(y_pred).all():
-                            y_pred = torch.nan_to_num(y_pred, nan=0.0, posinf=0.0, neginf=0.0)
-                        if not torch.isfinite(y_true).all():
-                            y_true = torch.nan_to_num(y_true, nan=0.0, posinf=0.0, neginf=0.0)
-                        if valid_mask is not None:
-                            valid_mask = valid_mask.to(dtype=torch.bool, device=y_pred.device)
-                            if valid_mask.numel() == 0 or valid_mask.sum() == 0:
-                                continue
-
-                        channel_loss = self._compute_channel_loss(y_pred, y_true, instrument_ids, valid_mask)
-                        if not torch.isfinite(channel_loss):
-                            if self.trainer.is_global_zero:
-                                print(f"[WARN] Non-finite channel_loss {node_type} ar{ar_i} step{step}; skipping.")
-                            continue
-
-                        weighted_loss = channel_loss * instrument_weight
-                        total_loss = total_loss + weighted_loss
-                        ar_loss = ar_loss + weighted_loss
-                        num_predictions += 1
-                        ar_terms += 1
-
-                        self.log(
-                            f"val_loss_{node_type}", weighted_loss.detach(),
-                            sync_dist=False, on_epoch=True, batch_size=1,
-                            prog_bar=False, logger=True, rank_zero_only=True,
+                        out_dir = os.path.join(self.val_csv_out_dir, f"ar{ar_i}")
+                        os.makedirs(out_dir, exist_ok=True)
+                        self._save_latent_concatenated_csv(
+                            current_input, node_type, preds_list, gts_list,
+                            valid_mask_list, out_dir, batch_idx,
+                            mode="val", ar_step=ar_i,
+                            init_time_str_override=rollout_init_str,
+                            persistence_source_batch=sequence[0],  # [MK] Persistence
                         )
 
-                        # --- masked per-channel metrics ---
-                        y_pred_unnorm = self.unnormalize_standardscaler(y_pred, node_type)
-                        y_true_unnorm = self.unnormalize_standardscaler(y_true, node_type)
-                        if valid_mask is not None:
-                            vm_f = valid_mask.float()
-                            denom_ch = vm_f.sum(dim=0).clamp_min(1.0)
-                            mse_elems = (y_pred_unnorm - y_true_unnorm).pow(2)
-                            rmse_ch = torch.sqrt((mse_elems * vm_f).sum(dim=0) / denom_ch + 1e-12)
-                            mae_ch = ((y_pred_unnorm - y_true_unnorm).abs() * vm_f).sum(dim=0) / denom_ch
-                            bias_ch = ((y_pred_unnorm - y_true_unnorm) * vm_f).sum(dim=0) / denom_ch
-                        else:
-                            rmse_ch = torch.sqrt(F.mse_loss(y_pred_unnorm, y_true_unnorm, reduction="none")).mean(dim=0)
-                            mae_ch = F.l1_loss(y_pred_unnorm, y_true_unnorm, reduction="none").mean(dim=0)
-                            bias_ch = (y_pred_unnorm - y_true_unnorm).mean(dim=0)
+            if ar_terms > 0:
+                self.log(f"val_loss_ar{ar_i}", (ar_loss / ar_terms).detach(),
+                         on_epoch=True, sync_dist=True, batch_size=1, prog_bar=False)
 
-                        all_step_rmse[node_type].append(rmse_ch)
-                        all_step_mae[node_type].append(mae_ch)
-                        all_step_bias[node_type].append(bias_ch)
-
-                        # --- val CSV (AR-aware: per-AR dir, pinned init, AR lead offset) ---
-                        if (
-                            self.trainer.is_global_zero
-                            and step == 0
-                            and self.val_csv_enabled
-                            and batch_idx < max(1, self.val_csv_num_batches)
-                            and (self.current_epoch % max(1, self.val_csv_every_n_epochs) == 0)
-                        ):
-                            out_dir = os.path.join(self.val_csv_out_dir, f"ar{ar_i}")
-                            os.makedirs(out_dir, exist_ok=True)
-                            self._save_latent_concatenated_csv(
-                                current_input, node_type, preds_list, gts_list,
-                                valid_mask_list, out_dir, batch_idx,
-                                mode="val", ar_step=ar_i,
-                                init_time_str_override=rollout_init_str,
-                                persistence_source_batch=sequence[0],  # [MK] Persistence
-                            )
-
-                if ar_terms > 0:
-                    self.log(f"val_loss_ar{ar_i}", (ar_loss / ar_terms).detach(),
-                             on_epoch=True, sync_dist=True, batch_size=1, prog_bar=False)
+        with torch.no_grad():
+            run_rollout(self, sequence, on_window)
 
         # --- per-node RMSE summary print (rank 0, first batch) ---
         if self.trainer.is_global_zero and batch_idx == 0:
@@ -3515,135 +3449,112 @@ class GNNLightning(pl.LightningModule):
     def _ar_predict_step_eval(self, sequence: List[HeteroData], batch_idx: int):
         """Eval-mode AR prediction.
 
-        Structurally identical to _ar_training_step:
-          - sequence[0]   = real encoder input
-          - sequence[i]   = real template_window for AR step i (real target nodes)
-          - sequence[i-1] = real prev_window for build_synthetic_window
+        Same rollout as training (ar.rollout.run_rollout): window 0 encodes its
+        real observations, window i > 0 encodes the buffer's tail and is scored
+        against sequence[i]'s real targets.
         No gradients. No loss. CSV output per AR step.
         """
-        from ar.synthetic import build_synthetic_window
+        from ar.rollout import run_rollout
 
         ar_steps = len(sequence)
         print(f"[PREDICT][EVAL-AR] batch {batch_idx}: ar_steps={ar_steps}")
 
         all_window_preds = []
-        prev_predictions = None
 
         # Init time is pinned to the FIRST window for the whole rollout
         # Valid times still advance via each step's target_times.
         rollout_init_str = self._extract_init_time_str(sequence[0])
 
-        with torch.no_grad():
-            for i in range(ar_steps):
+        def on_window(i, current_input, prev_predictions, mesh_features_per_step):
+            print(f"[DIAG] i={i} target window bin_name={getattr(sequence[i], 'bin_name', 'unknown')} "
+                  f"init_time={getattr(sequence[i], 'init_time', None)}")
+            print(f"[DIAG] i={i} current_input.bin_name={getattr(current_input, 'bin_name', 'unknown')}")
+            print(f"[DIAG] i={i} current_input.init_time={getattr(current_input, 'init_time', 'MISSING')}")
+            print(f"[DIAG] i={i} resolved_init_ts={self._resolve_init_ts(current_input)}")
+            print(f"[DIAG] i={i} extracted_init_time_str={self._extract_init_time_str(current_input)}")
+            all_window_preds.append(prev_predictions)
 
-                print(f"[DIAG] i={i} target window bin_name={getattr(sequence[i], 'bin_name', 'unknown')} "
-                      f"init_time={getattr(sequence[i], 'init_time', None)}")
+            # Save predictions for this AR step.
+            # Ground truth comes from sequence[i+1] (same as training).
+            # target_window = sequence[i + 1]
+            # Extract ground truth from current_input's own target nodes,
+            ground_truth_data = self._extract_ground_truths_and_metadata(
+                current_input, prev_predictions
+            )
 
-                if i == 0:
-                    current_input = sequence[0]
-                    is_first = True
-                else:
-                    # Identical to _ar_training_step:
-                    # template_window=sequence[i] provides REAL target nodes for this step.
-                    current_input = build_synthetic_window(
-                        prev_predictions,
-                        prev_window=sequence[i - 1],
-                        template_window=sequence[i],
-                        observation_config=self.observation_config,
-                    )
-                    is_first = False
-                print(f"[DIAG] i={i} current_input.bin_name={getattr(current_input, 'bin_name', 'unknown')}")
-                print(f"[DIAG] i={i} current_input.init_time={getattr(current_input, 'init_time', 'MISSING')}")
-                print(f"[DIAG] i={i} resolved_init_ts={self._resolve_init_ts(current_input)}")
-                print(f"[DIAG] i={i} extracted_init_time_str={self._extract_init_time_str(current_input)}")
+            _nt = "surface_obs_target_step0"
+            if _nt in current_input.node_types:
+                _y = current_input[_nt].y
+                _y0 = _y[0] if _y is not None and _y.numel() > 0 else None
+                print(f"[YDIAG] i={i} current_input[{_nt}].y[0]={_y0} id={id(current_input[_nt].y)}")
 
-                result = self(current_input, is_first_ar_window=is_first)
-                if isinstance(result, tuple):
-                    prev_predictions, mesh_features_per_step = result
-                else:
-                    prev_predictions, mesh_features_per_step = result, None
+            out_dir = os.path.join(
+                self._prediction_output_dir, "pred_csv", f"obs-space-ar{i}"
+            )
+            os.makedirs(out_dir, exist_ok=True)
 
-                all_window_preds.append(prev_predictions)
+            for node_type, preds_list in prev_predictions.items():
+                if not preds_list:
+                    continue
+                if node_type not in ground_truth_data:
+                    continue
+                gt_data = ground_truth_data[node_type]
 
-                # Save predictions for this AR step.
-                # Ground truth comes from sequence[i+1] (same as training).
-                # target_window = sequence[i + 1]
-                # Extract ground truth from current_input's own target nodes,
-                ground_truth_data = self._extract_ground_truths_and_metadata(
-                    current_input, prev_predictions
+                print(f"[DIAG] prev_predictions keys: {list(prev_predictions.keys())}")
+                print(f"[DIAG] current_input node_types: {current_input.node_types}")
+                print(f"[DIAG] ground_truth_data keys: {list(ground_truth_data.keys())}")
+                for k, v in ground_truth_data.items():
+                    print(f"[DIAG]   {k}: gts_list len={len(v['gts_list'])}, "
+                          f"types={[type(g).__name__ if g is not None else 'None' for g in v['gts_list']]}")
+                self._save_latent_concatenated_csv(
+                    batch=current_input,
+                    node_type=node_type,
+                    preds_list=preds_list,
+                    gts_list=gt_data["gts_list"],
+                    valid_mask_list=gt_data["valid_mask_list"],
+                    out_dir=out_dir,
+                    batch_idx=batch_idx,
+                    mode="predict",
+                    ar_step=i,
+                    init_time_str_override=rollout_init_str,
+                    persistence_source_batch=sequence[0],  # [MK] Persistence
                 )
 
-                _nt = "surface_obs_target_step0"
-                if _nt in current_input.node_types:
-                    _y = current_input[_nt].y
-                    _y0 = _y[0] if _y is not None and _y.numel() > 0 else None
-                    print(f"[YDIAG] i={i} current_input[{_nt}].y[0]={_y0} id={id(current_input[_nt].y)}")
-
-                out_dir = os.path.join(
-                    self._prediction_output_dir, "pred_csv", f"obs-space-ar{i}"
-                )
-                os.makedirs(out_dir, exist_ok=True)
-
-                for node_type, preds_list in prev_predictions.items():
-                    if not preds_list:
-                        continue
-                    if node_type not in ground_truth_data:
-                        continue
-                    gt_data = ground_truth_data[node_type]
-
-                    print(f"[DIAG] prev_predictions keys: {list(prev_predictions.keys())}")
-#                    print(f"[DIAG] target_window node_types: {target_window.node_types}")
-                    print(f"[DIAG] current_input node_types: {current_input.node_types}")
-                    print(f"[DIAG] ground_truth_data keys: {list(ground_truth_data.keys())}")
-                    for k, v in ground_truth_data.items():
-                        print(f"[DIAG]   {k}: gts_list len={len(v['gts_list'])}, "
-                              f"types={[type(g).__name__ if g is not None else 'None' for g in v['gts_list']]}")
-                    self._save_latent_concatenated_csv(
-                        batch=current_input,
-                        node_type=node_type,
-                        preds_list=preds_list,
-                        gts_list=gt_data["gts_list"],
-                        valid_mask_list=gt_data["valid_mask_list"],
-                        out_dir=out_dir,
-                        batch_idx=batch_idx,
-                        mode="predict",
-                        ar_step=i,
-                        init_time_str_override=rollout_init_str,
-                        persistence_source_batch=sequence[0],  # [MK] Persistence
-                    )
-
-                # --- mesh-grid predictions for this AR step ---
-                if self.enable_mesh_pred:
-                    try:
-                        with torch.no_grad():
-                            if not mesh_features_per_step:
-                                print(f"[PREDICT][EVAL-AR] i={i} no mesh features available")
-                            else:
-                                mesh_pred_edges = self._get_mesh_pred_edges()
-                                # init pinned to rollout start (matches obs-space CSV naming)
-                                init_time_unix = self._extract_init_time_unix(sequence[0])
-                                num_latent_steps = len(mesh_features_per_step)
-                                ar_offset_hours = float(i) * float(num_latent_steps) * float(self.latent_step_hours)
-                                mesh_predictions = self._decode_all_steps_to_mesh(
-                                    mesh_features_per_step, mesh_pred_edges, init_time_unix,
-                                    ar_offset_hours=ar_offset_hours,
+            # --- mesh-grid predictions for this AR step ---
+            if self.enable_mesh_pred:
+                try:
+                    with torch.no_grad():
+                        if not mesh_features_per_step:
+                            print(f"[PREDICT][EVAL-AR] i={i} no mesh features available")
+                        else:
+                            mesh_pred_edges = self._get_mesh_pred_edges()
+                            # init pinned to rollout start (matches obs-space CSV naming)
+                            init_time_unix = self._extract_init_time_unix(sequence[0])
+                            num_latent_steps = len(mesh_features_per_step)
+                            ar_offset_hours = float(i) * float(num_latent_steps) * float(self.latent_step_hours)
+                            mesh_predictions = self._decode_all_steps_to_mesh(
+                                mesh_features_per_step, mesh_pred_edges, init_time_unix,
+                                ar_offset_hours=ar_offset_hours,
+                            )
+                            if mesh_predictions:
+                                mesh_out_dir = os.path.join(
+                                    self._prediction_output_dir, "pred_csv", f"mesh-grid-ar{i}"
                                 )
-                                if mesh_predictions:
-                                    mesh_out_dir = os.path.join(
-                                        self._prediction_output_dir, "pred_csv", f"mesh-grid-ar{i}"
-                                    )
-                                    self._save_mesh_predictions(
-                                        mesh_predictions, mesh_pred_edges,
-                                        batch_idx=batch_idx, epoch=0, mode="predict",
-                                        batch=current_input,
-                                        output_dir=mesh_out_dir,
-                                        ar_offset_hours=ar_offset_hours,
-                                        init_time_str_override=rollout_init_str,
-                                    )
-                    except Exception as e:
-                        print(f"[PREDICT][EVAL-AR] i={i} mesh prediction failed (non-critical): {e}")
-                        import traceback
-                        traceback.print_exc()
+                                self._save_mesh_predictions(
+                                    mesh_predictions, mesh_pred_edges,
+                                    batch_idx=batch_idx, epoch=0, mode="predict",
+                                    batch=current_input,
+                                    output_dir=mesh_out_dir,
+                                    ar_offset_hours=ar_offset_hours,
+                                    init_time_str_override=rollout_init_str,
+                                )
+                except Exception as e:
+                    print(f"[PREDICT][EVAL-AR] i={i} mesh prediction failed (non-critical): {e}")
+                    import traceback
+                    traceback.print_exc()
+
+        with torch.no_grad():
+            run_rollout(self, sequence, on_window)
 
         return all_window_preds
 
