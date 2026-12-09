@@ -38,7 +38,9 @@ class _Chunk:
     with the window it was predicted in.
     """
 
-    def __init__(self, x, mask, lat, lon, times, pressure_level, edge_src, edge_dst, edge_attr, start, end):
+    def __init__(self, x, mask, lat, lon, times, pressure_level, edge_src, edge_dst, edge_attr, start, end,
+                 label=""):
+        self.label = label                # source, for the [ARFLOW] log: "real obs" or "preds(wK)"
         self.x = x
         self.mask = mask
         self.lat = lat
@@ -69,6 +71,9 @@ class ObsBuffer:
         # Real window-0 inputs: the template for fallback columns when a target
         # row lacks a time, metadata or satellite ID. They are all before T0.
         self._first_x: Dict[str, torch.Tensor] = {}
+        # Where the rows of the last write_inputs() came from: label -> start, end,
+        # rows per instrument, actual time span. Read by the [ARFLOW] log.
+        self.last_sources: Dict[str, dict] = {}
 
         for node_type in first_window.node_types:
             if not node_type.endswith("_input"):
@@ -98,10 +103,11 @@ class ObsBuffer:
                 edge_attr=ea,
                 start=int(init_time_unix) - self.input_seconds,
                 end=int(init_time_unix),
+                label="real obs",
             ))
 
     def append_predictions(self, predictions: Dict[str, List[torch.Tensor]], window: HeteroData,
-                           window_start_unix: int, window_end_unix: int) -> None:
+                           window_start_unix: int, window_end_unix: int, label: str = "preds") -> None:
         """Add one window's predictions at that window's target locations.
 
         Encoder edges for the predicted rows are the window's decoder edges,
@@ -154,12 +160,21 @@ class ObsBuffer:
                     edge_attr=ea,
                     start=window_start_unix,
                     end=window_end_unix,
+                    label=label,
                 ))
 
-    def drop_before(self, t_unix: int) -> None:
-        """Forget chunks whose whole period ends at or before ``t_unix``."""
+    def drop_before(self, t_unix: int) -> List[tuple]:
+        """Forget chunks whose whole period ends at or before ``t_unix``.
+
+        Returns the (label, start, end) of each dropped source, for the [ARFLOW] log.
+        """
+        dropped = {}
         for node_type, chunks in self._chunks.items():
+            for c in chunks:
+                if c.end <= int(t_unix):
+                    dropped[c.label] = (c.label, c.start, c.end)
             self._chunks[node_type] = [c for c in chunks if c.end > int(t_unix)]
+        return sorted(dropped.values(), key=lambda d: d[1])
 
     def write_inputs(self, template: HeteroData, t_unix: int) -> HeteroData:
         """Return a copy of ``template`` whose inputs are the buffer's tail
@@ -170,6 +185,7 @@ class ObsBuffer:
         """
         t_start, t_end = int(t_unix) - self.input_seconds, int(t_unix)
         out = copy.deepcopy(template)
+        self.last_sources = {}
         for node_type, chunks in self._chunks.items():
             if node_type not in out.node_types:
                 continue
@@ -185,6 +201,12 @@ class ObsBuffer:
                 if not bool(keep.any()):
                     continue
                 rows = keep.nonzero(as_tuple=True)[0]
+                src = self.last_sources.setdefault(
+                    c.label, {"start": c.start, "end": c.end, "rows": {}, "tmin": None, "tmax": None})
+                src["rows"][inst_name] = src["rows"].get(inst_name, 0) + rows.numel()
+                kept_t = c.times[rows]
+                src["tmin"] = kept_t.min() if src["tmin"] is None else torch.minimum(src["tmin"], kept_t.min())
+                src["tmax"] = kept_t.max() if src["tmax"] is None else torch.maximum(src["tmax"], kept_t.max())
                 new_idx = torch.full((c.x.shape[0],), -1, dtype=torch.long, device=c.x.device)
                 new_idx[rows] = torch.arange(rows.numel(), device=c.x.device) + offset
 

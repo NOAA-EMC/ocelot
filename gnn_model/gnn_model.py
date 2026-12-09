@@ -2001,7 +2001,8 @@ class GNNLightning(pl.LightningModule):
         # are fed back detached (pushforward), see ar/rollout.py.
         # [MK DEBUG] for K=2 wihle AR=3. wrapping loss lope within autocast loop, disable cache
         with torch.autocast(device_type="cuda", dtype=torch.float16, cache_enabled=False):
-            run_rollout(self, sequence, on_window, grad_windows=loss_windows)
+            run_rollout(self, sequence, on_window, grad_windows=loss_windows,
+                        log_flow="TRAIN" if batch_idx == 0 and self.trainer.is_global_zero else None)
 
         # Anchor zero-loss to all parameters to keep DDP happy
         dummy_loss = sum(p.sum() * 0.0 for p in self.parameters())
@@ -2448,7 +2449,8 @@ class GNNLightning(pl.LightningModule):
                          on_epoch=True, sync_dist=True, batch_size=1, prog_bar=False)
 
         with torch.no_grad():
-            run_rollout(self, sequence, on_window)
+            run_rollout(self, sequence, on_window,
+                        log_flow="VAL" if batch_idx == 0 and self.trainer.is_global_zero else None)
 
         # --- per-node RMSE summary print (rank 0, first batch) ---
         if self.trainer.is_global_zero and batch_idx == 0:
@@ -3554,7 +3556,7 @@ class GNNLightning(pl.LightningModule):
                     traceback.print_exc()
 
         with torch.no_grad():
-            run_rollout(self, sequence, on_window)
+            run_rollout(self, sequence, on_window, log_flow="PREDICT" if batch_idx == 0 else None)
 
         return all_window_preds
 
