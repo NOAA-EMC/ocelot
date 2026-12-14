@@ -29,6 +29,9 @@ FSOI = Path(__file__).resolve().parent.parent
 DEFAULT_ROOTS = [FSOI / "fsoi_outputs" / "ose_frozen_metric",
                  FSOI / "fsoi_outputs" / "ose_frozen_metric_surface"]
 DEFAULT_OUT = FSOI / "fsoi_outputs" / "paper_figures_v2"
+# Repeats of the SEVIRI cycles on 9- and 17-point grids; their closure ratios
+# are overlaid on panel (b) and their 17-point curves drawn in panel (a).
+DEFAULT_REFINED = FSOI / "fsoi_outputs" / "path_convergence"
 
 # Categorical slots 1-4 of the validated palette; every adjacent pair clears the
 # CVD floor (worst deutan dE 9.2); the red/blue/green of
@@ -120,6 +123,22 @@ def load_path_cycles(roots) -> pd.DataFrame:
     return d.sort_values(["_rank", "curr_bin"]).reset_index(drop=True)
 
 
+def load_refined(root) -> dict:
+    """{(instrument, curr_bin): {n_points: row}} for the refined path runs."""
+    refined = {}
+    if root is None or not Path(root).is_dir():
+        return refined
+    for csv in sorted(Path(root).glob("*/evaluation/ose_results.csv")):
+        d = pd.read_csv(csv)
+        if "path_integration_enabled" not in d.columns:
+            continue
+        d = d[d.path_integration_enabled.astype(str).str.strip().str.lower().eq("true")]
+        for _, r in d.iterrows():
+            n = len(_floats(r.path_integration_t_values))
+            refined.setdefault((r.denied_instruments, str(r.curr_bin)), {})[n] = r
+    return refined
+
+
 def select_examples(d: pd.DataFrame, n_curved: int = 3) -> pd.DataFrame:
     """The n_curved most curved cycles, plus the straightest cycle from an
     instrument not already shown (or else the straightest remaining cycle), so
@@ -132,7 +151,7 @@ def select_examples(d: pd.DataFrame, n_curved: int = 3) -> pd.DataFrame:
     return pd.concat([straight, curved])
 
 
-def panel_derivative(ax, d) -> None:
+def panel_derivative(ax, d, refined) -> None:
     ax.grid(True, color=GRID, linewidth=0.4)
     ax.set_axisbelow(True)
     ax.axhline(0, color="#94a3b8", linewidth=0.5)
@@ -144,14 +163,26 @@ def panel_derivative(ax, d) -> None:
         variants = VARIANTS.get(inst, [(COLORS.get(inst, MUTED), MARKERS.get(inst, "o"))])
         colour, marker = variants[min(k, len(variants) - 1)]
         t, f = _floats(r.path_integration_t_values), _floats(r.path_directional_derivatives)
-        peak = np.max(np.abs(f))
-        f = f / peak if peak > 0 else f
-        ax.plot(t, f, "-", color=colour, linewidth=1.0, marker=marker, markersize=3.2,
-                markerfacecolor="white", markeredgecolor=colour, markeredgewidth=0.8,
-                zorder=3, label=f"{r.label}  two-point {float(r.matched_closure_ratio):.2f}")
+        dense = refined.get((inst, str(r.curr_bin)), {}).get(17)
+        if dense is not None:
+            # The 17-point curve resolves the path; the five-point values sit on it.
+            td, fd = _floats(dense.path_integration_t_values), _floats(dense.path_directional_derivatives)
+            peak = np.max(np.abs(fd))
+            scale = peak if peak > 0 else 1.0
+            ax.plot(td, fd / scale, "-", color=colour, linewidth=1.0, zorder=3)
+            ax.plot(t, f / scale, marker, color=colour, markersize=3.2, markerfacecolor="white",
+                    markeredgecolor=colour, markeredgewidth=0.8, zorder=4,
+                    label=f"{r.label}  two-point {float(r.matched_closure_ratio):.2f}")
+            f = f / scale
+        else:
+            peak = np.max(np.abs(f))
+            f = f / peak if peak > 0 else f
+            ax.plot(t, f, "-", color=colour, linewidth=1.0, marker=marker, markersize=3.2,
+                    markerfacecolor="white", markeredgecolor=colour, markeredgewidth=0.8,
+                    zorder=3, label=f"{r.label}  two-point {float(r.matched_closure_ratio):.2f}")
         ax.plot([t[0], t[-1]], [f[0], f[-1]], "--", color=colour, linewidth=0.7,
                 alpha=0.6, zorder=2)
-    ax.set_xlabel("Path fraction $t$ (denied $\\to$ control)", labelpad=2)
+    ax.set_xlabel("Path fraction $t$ (replacement $\\to$ control)", labelpad=2)
     ax.set_ylabel("Directional derivative (scaled by curve peak)", labelpad=2)
     ax.set_title("(a) Curvature along the path", loc="left", color=INK, pad=4)
     ax.legend(frameon=False, loc="lower right", handlelength=1.6, handletextpad=0.4,
@@ -159,7 +190,7 @@ def panel_derivative(ax, d) -> None:
     ax.tick_params(pad=1.5)
 
 
-def panel_closure(ax, d) -> None:
+def panel_closure(ax, d, refined) -> None:
     y = np.arange(len(d))[::-1]
     ax.grid(True, axis="x", color=GRID, linewidth=0.4)
     ax.set_axisbelow(True)
@@ -173,6 +204,22 @@ def panel_closure(ax, d) -> None:
         ax.plot(a, yi, MARKERS.get(inst, "o"), markersize=4.0, markerfacecolor="white",
                 markeredgecolor=colour, markeredgewidth=1.0, zorder=3)
         ax.plot(b, yi, MARKERS.get(inst, "o"), markersize=4.0, color=colour, zorder=4)
+        runs = refined.get((inst, str(r.curr_bin)), {})
+        if 9 in runs:
+            ax.plot(float(runs[9].path_closure_ratio), yi, "x", markersize=3.6, color=INK,
+                    markeredgewidth=0.8, zorder=5)
+        if 17 in runs:
+            ax.plot(float(runs[17].path_closure_ratio), yi, "*", markersize=5.5, color=INK,
+                    markeredgewidth=0.4, zorder=6)
+    handles = [plt.Line2D([], [], linestyle="none", marker="o", markersize=4.0, markerfacecolor="white",
+                          markeredgecolor=MUTED, label="2 points"),
+               plt.Line2D([], [], linestyle="none", marker="o", markersize=4.0, color=MUTED, label="5 points")]
+    if any(9 in v for v in refined.values()):
+        handles.append(plt.Line2D([], [], linestyle="none", marker="x", markersize=3.6, color=INK, label="9 points"))
+    if any(17 in v for v in refined.values()):
+        handles.append(plt.Line2D([], [], linestyle="none", marker="*", markersize=5.5, color=INK, label="17 points"))
+    ax.legend(handles=handles, frameon=False, loc="lower right", handletextpad=0.2,
+              labelspacing=0.25, borderaxespad=0.2)
     ax.set_yticks(y, d.label.tolist())
     ax.set_xlim(min(-0.2, float(d.matched_closure_ratio.min()) - 0.25),
                 max(2.0, float(d.matched_closure_ratio.max()) + 0.25))
@@ -183,13 +230,14 @@ def panel_closure(ax, d) -> None:
     ax.tick_params(pad=1.5)
 
 
-def build(roots, out_dir: Path, dpi: int) -> list[Path]:
+def build(roots, out_dir: Path, dpi: int, refined_root=DEFAULT_REFINED) -> list[Path]:
     d = load_path_cycles(roots)
-    print(f"{len(d)} path-integration cycles")
+    refined = load_refined(refined_root)
+    print(f"{len(d)} path-integration cycles; {len(refined)} with refined grids")
     fig, axes = plt.subplots(1, 2, figsize=(WIDTH_IN, 0.195 * len(d) + 1.25),
                              gridspec_kw={"width_ratios": [1.05, 1.0], "wspace": 0.52})
-    panel_derivative(axes[0], d)
-    panel_closure(axes[1], d)
+    panel_derivative(axes[0], d, refined)
+    panel_closure(axes[1], d, refined)
     fig.subplots_adjust(left=0.085, right=0.995, top=0.93, bottom=0.115)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -213,8 +261,10 @@ def main() -> None:
     p.add_argument("--root", type=Path, nargs="+", default=DEFAULT_ROOTS)
     p.add_argument("--output", type=Path, default=Path("FSOI/fsoi_outputs/paper_figures_v2"))
     p.add_argument("--dpi", type=int, default=600)
+    p.add_argument("--refined-root", type=Path, default=DEFAULT_REFINED,
+                   help="9- and 17-point path runs overlaid on the figure")
     a = p.parse_args()
-    for path in build(a.root, a.output, a.dpi):
+    for path in build(a.root, a.output, a.dpi, a.refined_root):
         print(f"Saved: {path}")
 
 

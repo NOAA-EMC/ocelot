@@ -100,6 +100,7 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fsoi_target_metric import metric_provenance
+import fsoi_timing
 
 ABSOLUTE_SIGNAL_FLOOR = 1e-12
 REPRO_SIGNAL_MULTIPLIER = 10.0
@@ -1419,11 +1420,13 @@ def compute_matched_conditional_fsoi_for_pair(
     control_inputs, control_replace_idx = _make_inputs(denied=False)
     denied_inputs, denied_replace_idx = _make_inputs(denied=True)
 
-    j_control, grad_control, _, _ = _loss_and_grads(
-        control_inputs,
-        control_replace_idx,
-        grad_instruments=[] if structural else None,
-    )
+    timing_tags = dict(replaced=";".join(sorted(present_denied)), denial_mode=denial_mode)
+    with fsoi_timing.stage("matched_control_forward_backward", **timing_tags):
+        j_control, grad_control, _, _ = _loss_and_grads(
+            control_inputs,
+            control_replace_idx,
+            grad_instruments=[] if structural else None,
+        )
     j_control_value = float(j_control.detach().item())
     torch.cuda.empty_cache()
     if structural:
@@ -1432,11 +1435,12 @@ def compute_matched_conditional_fsoi_for_pair(
         grad_denied, input_mask_synced, input_mask_counts = {}, False, ""
     else:
         dropped_rows = ""
-        j_denied, grad_denied, input_mask_synced, input_mask_counts = _loss_and_grads(
-            denied_inputs,
-            denied_replace_idx,
-            sync_denied_input_mask=True,
-        )
+        with fsoi_timing.stage("matched_reference_forward_backward", **timing_tags):
+            j_denied, grad_denied, input_mask_synced, input_mask_counts = _loss_and_grads(
+                denied_inputs,
+                denied_replace_idx,
+                sync_denied_input_mask=True,
+            )
         j_denied_value = float(j_denied.detach().item())
     torch.cuda.empty_cache()
 
@@ -1495,7 +1499,8 @@ def compute_matched_conditional_fsoi_for_pair(
             matched_control_repro_error = candidate_repro_error
             matched_control_repro_source = "representative_pair"
     if run_control_repro_check:
-        j_control_repeat_value = _loss_value_no_grad(control_inputs, control_replace_idx)
+        with fsoi_timing.stage("control_forward_only", **timing_tags):
+            j_control_repeat_value = _loss_value_no_grad(control_inputs, control_replace_idx)
         matched_control_repro_error = abs(j_control_repeat_value - j_control_value)
         matched_control_repro_source = "this_pair_repeat"
     signal_threshold, repro_error, threshold_basis = _signal_threshold_from_repro(
@@ -1533,7 +1538,9 @@ def compute_matched_conditional_fsoi_for_pair(
                 grad_map = grad_control
             else:
                 inputs_t = _make_path_inputs(t_value)
-                loss_t, grad_map, _, _ = _loss_and_grads(inputs_t, control_replace_idx)
+                with fsoi_timing.stage("path_interior_forward_backward", t=float(t_value),
+                                       n_path_points=len(path_t_values), **timing_tags):
+                    loss_t, grad_map, _, _ = _loss_and_grads(inputs_t, control_replace_idx)
                 loss_value = float(loss_t.detach().item())
                 torch.cuda.empty_cache()
 
