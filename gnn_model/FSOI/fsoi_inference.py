@@ -75,6 +75,7 @@ from fsoi_model_extensions import (  # noqa: E402
     freeze_model_for_fsoi,
 )
 from weight_utils import load_weights_from_yaml  # noqa: E402
+import fsoi_timing  # noqa: E402
 from fsoi_target_metric import (  # noqa: E402
     SparseTargetError, begin_target_cycle, get_target_plan, metric_provenance, save_target_plans,
     configure_observation_verification,
@@ -202,8 +203,12 @@ def _compute_innovation_diagnostics(
     pair_idx: int,
     curr_bin: str,
     lead_step: int,
+    valid_masks: "dict | None" = None,
 ) -> list[dict]:
     """Compute per-instrument, per-channel innovation statistics.
+
+    Entries flagged as missing (validity mask False, or the conventional
+    sentinel) are excluded for every source.
 
     Returns a list of records (one per instrument×channel) with:
       mean, std, skewness, median, IQR-scaled spread, Bowley skewness,
@@ -218,6 +223,9 @@ def _compute_innovation_diagnostics(
         xa_cpu = xa[inst].detach().cpu().float()
         dx = (xa_cpu - xb[inst].detach().cpu().float())  # [N, C]
         n_obs, n_ch = dx.shape
+        mask = None
+        if valid_masks is not None and inst in valid_masks and tuple(valid_masks[inst].shape) == tuple(dx.shape):
+            mask = valid_masks[inst].detach().cpu().bool().numpy()
         for ch in range(n_ch):
             d = dx[:, ch].numpy()
             x = xa_cpu[:, ch].numpy()
@@ -228,6 +236,8 @@ def _compute_innovation_diagnostics(
             # channels with exactly -9.0 in normalised space.  Exclude these
             # from all statistics so they don't contaminate means / RMSE.
             valid = ~np.isclose(x, SENTINEL_OBS, rtol=0.0, atol=SENTINEL_OBS_ATOL)
+            if mask is not None:
+                valid &= mask[:, ch]
             d = d[valid]
             x = x[valid]
             n_valid = int(valid.sum())
@@ -657,16 +667,21 @@ def compute_fsoi_for_pair(
         #   - Encoder: prev_batch INPUT obs → mesh
         #   - Decoder: mesh → curr_batch INPUT locations (pseudo-targets)
         #   - Result: xb predictions at same locations as xa
-        xb_raw, subsample_indices, sampling_designs = predict_at_targets(
-            model,
-            prev_batch,
-            curr_batch,  # Pass curr_batch for INPUT locations and metadata
-            observation_config,  # Pass config for proper channel/metadata handling
-            forecast_step=lead_step,
-            keep_instruments=keep_x_instruments,  # Only predict for instruments in xa
-            max_decoder_nodes=max_decoder_nodes,  # Cap heavy decoder instruments
-            return_sampling_info=True,
-        )
+        fsoi_timing.set_tags(pair_idx=pair_idx, lead_step=lead_step)
+        with fsoi_timing.stage("background_generation_and_decoding"):
+            xb_raw, subsample_indices, sampling_designs = predict_at_targets(
+                model,
+                prev_batch,
+                curr_batch,  # Pass curr_batch for INPUT locations and metadata
+                observation_config,  # Pass config for proper channel/metadata handling
+                forecast_step=lead_step,
+                keep_instruments=keep_x_instruments,  # Only predict for instruments in xa
+                max_decoder_nodes=max_decoder_nodes,  # Cap heavy decoder instruments
+                return_sampling_info=True,
+                # memory.sampling_seed: row-sampling seed for capped instruments. The
+                # default 42 reproduces every published run.
+                sampling_seed=int(mem_config.get('sampling_seed', 42)),
+            )
 
         # Track raw vs sampled row counts so aggregate CSVs can include
         # scaled total-impact columns for instruments capped by max_decoder_nodes.
@@ -766,8 +781,8 @@ def compute_fsoi_for_pair(
         # This computes FSOI impact in current observation space
         # background_endpoint: 'valid_only' (default) keeps entries flagged missing at their
         # control values, so the two endpoints differ exactly where FSOI is summed.
-        # 'all_channels' replaces every channel of a sampled row; set it explicitly to
-        # reproduce the 2025 seasonal evaluation, which used that endpoint.
+        # 'all_channels' replaces every channel of a sampled row, including entries flagged
+        # missing (sensitivity option; those entries are then outside the attribution sum).
         background_endpoint = fsoi_config['forecast'].get('background_endpoint', 'valid_only')
         if background_endpoint not in {'all_channels', 'valid_only'}:
             raise ValueError("forecast.background_endpoint must be all_channels or valid_only")
@@ -857,6 +872,7 @@ def compute_fsoi_for_pair(
                 pair_idx=pair_idx,
                 curr_bin=results['curr_bin'],
                 lead_step=lead_step,
+                valid_masks=valid_masks,
             )
             results['diag_records'].extend(diag)
             bad = [r for r in diag if r['normalized_rmse'] > 0.20]
@@ -864,6 +880,8 @@ def compute_fsoi_for_pair(
                 insts = sorted({r['instrument'] for r in bad})
                 print(f"[DIAG] WARNING: {len(bad)} channels have normalized_rmse > 20%: "
                       f"{insts} — xb may be a poor background for these instruments")
+        if fsoi_config['validation'].get('diagnostics_only', False):
+            continue  # innovation statistics only: no gradients or attribution
 
         # Optional: finite-difference gradient validation
         if run_fd_check:
@@ -1025,24 +1043,25 @@ def compute_fsoi_for_pair(
             print("[4-6/6] Pressure-stratified FSOI: one backward pass per target level...")
 
             if stratify_by_variable:
-                raw_results = compute_per_level_fsoi_by_variable(
-                    model=model,
-                    curr_batch=curr_batch,
-                    xa=xa,
-                    xb=xb,
-                    observation_config=observation_config,
-                    forecast_lead_step=lead_step,
-                    instrument_weights=instrument_weights,
-                    channel_weights=channel_weights,
-                    use_area_weights=use_area_weights,
-                    target_instruments=target_instruments,
-                    replace_indices=subsample_indices,
-                    requested_target_variables=target_variables,
-                    target_pressure_levels=target_pressure_levels,
-                    loss_reduction=loss_reduction,
-                    impact_factor=impact_factor,
-                    valid_masks=valid_masks,
-                )
+                with fsoi_timing.stage("combined_attribution_per_group"):
+                    raw_results = compute_per_level_fsoi_by_variable(
+                        model=model,
+                        curr_batch=curr_batch,
+                        xa=xa,
+                        xb=xb,
+                        observation_config=observation_config,
+                        forecast_lead_step=lead_step,
+                        instrument_weights=instrument_weights,
+                        channel_weights=channel_weights,
+                        use_area_weights=use_area_weights,
+                        target_instruments=target_instruments,
+                        replace_indices=subsample_indices,
+                        requested_target_variables=target_variables,
+                        target_pressure_levels=target_pressure_levels,
+                        loss_reduction=loss_reduction,
+                        impact_factor=impact_factor,
+                        valid_masks=valid_masks,
+                    )
 
                 per_level_results = []
                 scatter_saved = False
@@ -2246,6 +2265,13 @@ def main():
     print(f"\n✓ FSOI computation complete for {len(all_results)} pairs")
     if metric_config.get('audit_only', False):
         print(f"Target coverage audit written to {output_path / 'evaluation' / 'target_metric'}")
+        return
+    if fsoi_config['validation'].get('diagnostics_only', False):
+        eval_dir = output_path / "evaluation"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(all_diag_records).to_csv(eval_dir / "innovation_diagnostics.csv", index=False)
+        print(f"[DIAG] diagnostics_only: wrote {len(all_diag_records)} records to "
+              f"{eval_dir / 'innovation_diagnostics.csv'}")
         return
     if metric_config and not any(r.get('fsoi_by_step') for r in all_results):
         raise SparseTargetError("No eligible cycles; inspect target_metric coverage records before resubmission")

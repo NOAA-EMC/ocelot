@@ -1,0 +1,19 @@
+{
+  "title": "OCELOT: Observation-Centric Estimation and Learning for Outlook Trajectories, with the FSOI observation-impact module",
+  "upload_type": "software",
+  "description": "<p>OCELOT is a graph-transformer model that forecasts future observations directly from heterogeneous historical observations. This archive contains the model, data-preparation, and evaluation code, and the forecast sensitivity to observation impact (FSOI) module in <code>gnn_model/FSOI</code>: gradient-based observation-impact attribution, matched background-replacement experiments, path integration, directional finite-difference checks, sampling-sensitivity, bootstrap and computational-cost diagnostics, and the scripts that produce the figures and tables of the accompanying manuscript, <em>Validating Gradient-Based Observation Impact in an Observation-Driven Neural Weather Model</em>.</p>",
+  "creators": [
+    {
+      "name": "Gholoubi, Azadeh",
+      "affiliation": "Axiom Consultants, in support of NOAA/National Weather Service/Office of Modeling and Development"
+    }
+  ],
+  "keywords": [
+    "observation impact",
+    "forecast sensitivity",
+    "FSOI",
+    "neural weather prediction",
+    "automatic differentiation",
+    "graph neural network"
+  ]
+}

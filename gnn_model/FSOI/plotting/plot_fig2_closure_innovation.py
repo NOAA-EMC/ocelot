@@ -68,7 +68,7 @@ plt.rcParams.update({
 
 def build(root: Path, out_dir: Path, dpi: int) -> list[Path]:
     closure = pd.read_csv(root / "closure_cycles_combined.csv")
-    innov = pd.read_csv(root / "figureB_validation_source.csv")
+    innov = pd.read_csv(root / "innovation_summary.csv")   # from build_innovation_table.py
 
     medians = (closure.groupby(["target", "month"]).closure_ratio.median()
                .rename("median_closure_ratio").reset_index())
@@ -104,8 +104,7 @@ def build(root: Path, out_dir: Path, dpi: int) -> list[Path]:
 
     # ---------------------------------------------------------------- panel b
     ax = axes[1]
-    bars = (innov.assign(rms=innov["after fix"])
-            .sort_values("rms", ascending=False).reset_index(drop=True))
+    bars = innov.sort_values("rms", ascending=False).reset_index(drop=True)
     colors = [CONV if i in CONVENTIONAL else SAT for i in bars.instrument]
     ax.barh(range(len(bars)), bars.rms, color=colors, height=0.68, zorder=2)
     for y, v in enumerate(bars.rms):

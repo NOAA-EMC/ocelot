@@ -18,6 +18,7 @@ Arial or Helvetica text no smaller than 8 pt at final print size, raster at
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +34,7 @@ WIDTH_IN = 165.1 / 25.4
 BASE_PT = 8.0
 INK = "#1a1a1a"
 BLUE, RED = "#2166ac", "#b2182b"      # beneficial, detrimental
-ROOT = Path(__file__).resolve().parent.parent / "fsoi_outputs" / "seasonal_inclusion_weighted_final"
+ROOT = Path(os.environ.get("FSOI_SEASONAL_ROOT", Path(__file__).resolve().parent.parent / "fsoi_outputs" / "seasonal_inclusion_weighted_final"))
 DISPLAY = {"amsua": "AMSU-A", "atms": "ATMS", "avhrr": "AVHRR", "ssmis": "SSMIS",
            "ascat": "ASCAT", "seviri_asr": "SEVIRI ASR", "aircraft": "Aircraft",
            "radiosonde": "Radiosonde", "surface_obs": "Surface"}
@@ -120,6 +121,7 @@ def build(out_dir: Path, dpi: int) -> list[Path]:
                      color="white" if abs(val) > 0.45 * v else INK)
     ax1.tick_params(pad=1.5)
     cb = fig.colorbar(im, ax=ax1, shrink=0.92, pad=0.02, aspect=14)
+    cb.set_ticks([t / 10 for t in range(-3, 4) if abs(t / 10) <= v])
     cb.set_label("Relative impact", size=BASE_PT, labelpad=2)
     cb.ax.tick_params(labelsize=BASE_PT, width=0.5, length=2.0, pad=1.0)
     cb.outline.set_linewidth(0.5)
@@ -129,7 +131,7 @@ def build(out_dir: Path, dpi: int) -> list[Path]:
     ax2.set_yticks(range(len(cross)), [name(i) for i in cross.index])
     ax2.axvline(0, color="0.3", lw=0.6, zorder=3)
     ax2.set_xscale("symlog", linthresh=1e-3)
-    ax2.set_xlabel("Cross-target impact (own network excluded)", labelpad=2)
+    ax2.set_xlabel("Cross-target impact\n(own network excluded)", labelpad=2)
     ax2.set_title("(b) Comparable between instruments", loc="left", pad=4)
     ax2.grid(axis="x", color="#e2e2e2", lw=0.5, zorder=0)
     ax2.set_axisbelow(True)
@@ -139,7 +141,7 @@ def build(out_dir: Path, dpi: int) -> list[Path]:
     # axis runs at 9 pt to keep the exponents above AGU's 6 pt floor.
     ax2.tick_params(axis="x", labelsize=BASE_PT + 1.0)
 
-    fig.subplots_adjust(left=0.105, right=0.995, top=0.90, bottom=0.185)
+    fig.subplots_adjust(left=0.105, right=0.975, top=0.90, bottom=0.235)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = "figure4_instrument_impact_jgr"

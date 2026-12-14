@@ -78,6 +78,7 @@ def predict_at_targets(
     keep_instruments: list = None,  # NEW: filter which instruments to predict
     max_decoder_nodes: dict = None,  # NEW: cap decoder nodes per instrument {inst: int}
     return_sampling_info: bool = False,
+    sampling_seed: int = 42,  # row-sampling seed for capped instruments
 ) -> tuple:
     """
     Use observations from prev_batch to predict what the observations
@@ -236,7 +237,7 @@ def predict_at_targets(
                 lon_for_strat = getattr(curr_input, 'lon', None)
                 idx, sampling_designs[inst_name] = _stratified_spatial_subsample(
                     lat_for_strat, lon_for_strat,
-                    n_raw=N_raw, max_n=max_n, seed=42, return_sampling_info=True,
+                    n_raw=N_raw, max_n=max_n, seed=int(sampling_seed), return_sampling_info=True,
                 )
                 idx = idx.to(curr_input.x.device)
                 subsample_indices[inst_name] = idx
