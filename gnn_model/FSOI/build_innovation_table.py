@@ -36,9 +36,9 @@ print(d.groupby("series").curr_bin.nunique().to_string())
 
 ORDER = ["amsua", "atms", "avhrr", "ssmis", "radiosonde", "surface_obs", "aircraft", "ascat", "seviri_asr"]
 t = (d.groupby("instrument")
-       .agg(rms=("innovation_rmse", "median"), mean=("innovation_mean", "median"),
-            normalized_rmse=("normalized_rmse", "median"), records=("innovation_rmse", "size"))
-       .reindex([i for i in ORDER if i in set(d.instrument)]))
+     .agg(rms=("innovation_rmse", "median"), mean=("innovation_mean", "median"),
+          normalized_rmse=("normalized_rmse", "median"), records=("innovation_rmse", "size"))
+     .reindex([i for i in ORDER if i in set(d.instrument)]))
 out = a.out or a.root / "innovation_summary.csv"
 t.reset_index().to_csv(out, index=False)
 pd.set_option("display.width", 160)

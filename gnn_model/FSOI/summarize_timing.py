@@ -50,7 +50,10 @@ out = []
 for job, g in d.groupby("job"):
     med = g.groupby("stage").seconds.median()
     peak = g.groupby("stage").peak_allocated_gib.max()
-    get = lambda k: (med.get(k, float("nan")), peak.get(k, float("nan")))
+
+    def get(k, med=med, peak=peak):
+        return med.get(k, float("nan")), peak.get(k, float("nan"))
+
     ctl, bg = get("control_forward_only"), get("background_generation_and_decoding")
     c, r = get("matched_control_forward_backward"), get("matched_reference_forward_backward")
     i = get("path_interior_forward_backward")
